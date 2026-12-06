@@ -121,7 +121,7 @@ jobs:
           cd public
           git config user.name "leak-watch-bot"; git config user.email "leak-watch-bot@users.noreply.github.com"
           git add -A; git diff --cached --quiet || git commit -qm "snapshot $(date -u -d '+7 hours' '+%F %H:%M')"
-          git push -q
+          git pull -q --rebase -X theirs && git push -q
 
   save-state:
     name: "④ save state · core"
