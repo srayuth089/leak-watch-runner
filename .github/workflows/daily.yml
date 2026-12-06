@@ -78,6 +78,6 @@ jobs:
           git -C public add -A
           git -C public diff --cached --quiet || git -C public commit -qm "snapshot $(date -u +%F)"
           git -C public push -q
-          git -C core add state.json last_run.json
+          git -C core add state.json last_run.json config/leak_sites_auto.txt
           git -C core diff --cached --quiet || git -C core commit -qm "state $(date -u +%F)"
           git -C core push -q
