@@ -13,71 +13,154 @@ concurrency:
   group: daily
   cancel-in-progress: false
 
+env:
+  TOR_SETUP: |
+    sudo apt-get update -qq >/dev/null && sudo apt-get install -y -qq tor >/dev/null
+    sudo systemctl disable --now tor tor@default >/dev/null 2>&1 || true
+    sudo pkill -x tor || true; sleep 2
+    for p in 9050 9060 9070; do
+      mkdir -p /tmp/tor$p
+      tor --RunAsDaemon 1 --SocksPort $p --DataDirectory /tmp/tor$p --Log "notice file /tmp/tor$p.log" >/dev/null || echo "tor $p failed"
+    done
+    for i in $(seq 1 60); do
+      n=$(grep -l 'Bootstrapped 100%' /tmp/tor*.log 2>/dev/null | wc -l); [ "$n" -ge 2 ] && break; sleep 5
+    done
+    echo "tor instances up: $n/3"
+
 jobs:
-  watch:
+  # ── 1. start ──────────────────────────────────────────────
+  start:
+    name: "① start"
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    steps:
+      - run: echo "run $(date -u -d '+7 hours' '+%F %H:%M') Bangkok"
+
+  # ── 2. collect (parallel lines) ───────────────────────────
+  fetch:
+    name: "② fetch · ${{ matrix.source }}"
+    needs: start
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    strategy:
+      fail-fast: false
+      matrix:
+        source: [ransomlook, ransomware.live, ddosecrets]
+    steps:
+      - uses: actions/checkout@v4
+        with: { repository: srayuth089/leak-watch-core, ssh-key: "${{ secrets.CORE_DEPLOY_KEY }}", path: core }
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - run: pip install -q -r core/requirements.txt >/dev/null
+      - name: tor (fallback pipe)
+        run: bash -c "$TOR_SETUP"
+      - name: fetch
+        run: python -W ignore core/watch.py --stage fetch --source ${{ matrix.source }} --work work 2>/dev/null
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: "work-${{ matrix.source }}", path: work/, if-no-files-found: ignore, retention-days: 3 }
+
+  leaks:
+    name: "② leak sites · tor"
+    needs: start
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+        with: { repository: srayuth089/leak-watch-core, ssh-key: "${{ secrets.CORE_DEPLOY_KEY }}", path: core }
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - run: pip install -q -r core/requirements.txt >/dev/null
+      - name: tor ×3
+        run: bash -c "$TOR_SETUP"
+      - name: check leak sites
+        run: python -W ignore core/watch.py --stage leaks --work work --state core/state.json 2>/dev/null
+      - run: cp core/config/leak_sites_auto.txt work/ 2>/dev/null || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: work-leaks, path: work/, if-no-files-found: ignore, retention-days: 3 }
+
+  # ── 3. merge ──────────────────────────────────────────────
+  merge:
+    name: "③ merge · dedupe · flag 🇹🇭"
+    needs: [fetch, leaks]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with: { repository: srayuth089/leak-watch-core, ssh-key: "${{ secrets.CORE_DEPLOY_KEY }}", path: core }
+      - uses: actions/checkout@v4
+        with: { repository: srayuth089/leak-watch, ssh-key: "${{ secrets.ANNOUNCE_DEPLOY_KEY }}", path: public }
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - run: pip install -q -r core/requirements.txt >/dev/null
+      - uses: actions/download-artifact@v4
+        with: { pattern: "work-*", path: work, merge-multiple: true }
+      - name: merge
+        run: |
+          mv work/leak_sites_auto.txt core/config/ 2>/dev/null || true
+          python -W ignore core/watch.py --stage merge --work work --state core/state.json --public public 2>/dev/null | head -1 | grep -oE 'rows=.*'
+      - name: pack
+        run: |
+          mkdir -p out/state && cp core/state.json core/last_run.json out/state/ && cp core/config/leak_sites_auto.txt out/state/ 2>/dev/null || true
+          rsync -a --exclude .git public/ out/public/
+      - uses: actions/upload-artifact@v4
+        with: { name: out, path: out/, retention-days: 3 }
+
+  # ── 4. deliver (parallel) ─────────────────────────────────
+  publish:
+    name: "④ publish · leak-watch"
+    needs: merge
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with: { repository: srayuth089/leak-watch, ssh-key: "${{ secrets.ANNOUNCE_DEPLOY_KEY }}", path: public }
+      - uses: actions/download-artifact@v4
+        with: { name: out, path: out }
+      - run: |
+          rsync -a out/public/ public/
+          cd public
+          git config user.name "leak-watch-bot"; git config user.email "leak-watch-bot@users.noreply.github.com"
+          git add -A; git diff --cached --quiet || git commit -qm "snapshot $(date -u -d '+7 hours' '+%F %H:%M')"
+          git push -q
+
+  save-state:
+    name: "④ save state · core"
+    needs: merge
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with: { repository: srayuth089/leak-watch-core, ssh-key: "${{ secrets.CORE_DEPLOY_KEY }}", path: core }
+      - uses: actions/download-artifact@v4
+        with: { name: out, path: out }
+      - run: |
+          cp out/state/state.json out/state/last_run.json core/
+          cp out/state/leak_sites_auto.txt core/config/ 2>/dev/null || true
+          cd core
+          git config user.name "leak-watch-bot"; git config user.email "leak-watch-bot@users.noreply.github.com"
+          git add state.json last_run.json config/leak_sites_auto.txt
+          git diff --cached --quiet || git commit -qm "state $(date -u +%F)"
+          git pull -q --rebase && git push -q
+
+  alert:
+    name: "④ alert · telegram"
+    needs: merge
+    runs-on: ubuntu-latest
     env:
       TG_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
       TG_CHAT: ${{ secrets.TELEGRAM_CHAT_ID }}
     steps:
-      - uses: actions/checkout@v4
-        with:
-          repository: srayuth089/leak-watch
-          ssh-key: ${{ secrets.ANNOUNCE_DEPLOY_KEY }}
-          path: public
-
-      - uses: actions/checkout@v4
-        with:
-          repository: srayuth089/leak-watch-core
-          ssh-key: ${{ secrets.CORE_DEPLOY_KEY }}
-          path: core
-
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-
-      - name: Setup
+      - uses: actions/download-artifact@v4
+        with: { name: out, path: out }
+      - name: send
         run: |
-          pip install -q -r core/requirements.txt >/dev/null
-          sudo apt-get update -qq >/dev/null && sudo apt-get install -y -qq tor >/dev/null
-          sudo systemctl disable --now tor tor@default >/dev/null 2>&1 || true
-          sudo pkill -x tor || true; sleep 2
-          for p in 9050 9060 9070; do
-            mkdir -p /tmp/tor$p
-            tor --RunAsDaemon 1 --SocksPort $p --DataDirectory /tmp/tor$p --Log "notice file /tmp/tor$p.log" >/dev/null || echo "tor $p failed"
-          done
-          for i in $(seq 1 60); do
-            [ "$(grep -l 'Bootstrapped 100%' /tmp/tor*.log 2>/dev/null | wc -l)" -ge 2 ] && break; sleep 5
-          done
-
-      - name: Collect
-        run: |
-          python -W ignore core/watch.py --public public --state core/state.json > /tmp/run.log 2>&1 || { tail -1 /tmp/run.log | cut -c1-120; exit 1; }
-          grep -oE 'rows=.*' /tmp/run.log
-
-      - name: Alert
-        if: env.TG_TOKEN != ''
-        run: |
-          python - <<'PY'
-          import json, os, requests
-          d = json.load(open("core/last_run.json"))
+          if [ -z "$TG_TOKEN" ]; then echo "telegram not configured — skip"; exit 0; fi
+          python3 - <<'PY'
+          import json, os, urllib.request, urllib.parse
+          d = json.load(open("out/state/last_run.json"))
           th = [r for r in d["new"] if r["thai"]]
+          print("thai new:", len(th))
           if th:
               msg = "🇹🇭 leak-watch: new Thai claims\n" + "\n".join(f"• {r['victim']} — {r['group']} ({r['date']})" for r in th[:30])
-              requests.post(f"https://api.telegram.org/bot{os.environ['TG_TOKEN']}/sendMessage",
-                            data={"chat_id": os.environ["TG_CHAT"], "text": msg}, timeout=30)
+              urllib.request.urlopen(f"https://api.telegram.org/bot{os.environ['TG_TOKEN']}/sendMessage",
+                                     urllib.parse.urlencode({"chat_id": os.environ["TG_CHAT"], "text": msg}).encode(), timeout=30)
           PY
-
-      - name: Publish
-        run: |
-          for d in public core; do
-            git -C $d config user.name "leak-watch-bot"
-            git -C $d config user.email "leak-watch-bot@users.noreply.github.com"
-          done
-          git -C public add -A
-          git -C public diff --cached --quiet || git -C public commit -qm "snapshot $(date -u +%F)"
-          git -C public push -q
-          git -C core add state.json last_run.json config/leak_sites_auto.txt
-          git -C core diff --cached --quiet || git -C core commit -qm "state $(date -u +%F)"
-          git -C core push -q
