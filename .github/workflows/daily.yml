@@ -1,0 +1,80 @@
+name: daily
+
+on:
+  schedule:
+    - cron: "0 23 * * *"   # 06:00 Asia/Bangkok
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+concurrency:
+  group: daily
+  cancel-in-progress: false
+
+jobs:
+  watch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      TG_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+      TG_CHAT: ${{ secrets.TELEGRAM_CHAT_ID }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: srayuth089/leak-watch
+          ssh-key: ${{ secrets.ANNOUNCE_DEPLOY_KEY }}
+          path: public
+
+      - uses: actions/checkout@v4
+        with:
+          repository: srayuth089/leak-watch-core
+          ssh-key: ${{ secrets.CORE_DEPLOY_KEY }}
+          path: core
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Setup
+        run: |
+          pip install -q -r core/requirements.txt >/dev/null
+          sudo apt-get update -qq >/dev/null && sudo apt-get install -y -qq tor >/dev/null
+          sudo systemctl disable --now tor tor@default >/dev/null 2>&1 || true
+          sudo pkill -x tor || true; sleep 2
+          for p in 9050 9060 9070; do
+            mkdir -p /tmp/tor$p
+            tor --RunAsDaemon 1 --SocksPort $p --DataDirectory /tmp/tor$p --Log "notice file /tmp/tor$p.log" >/dev/null || echo "tor $p failed"
+          done
+          for i in $(seq 1 60); do
+            [ "$(grep -l 'Bootstrapped 100%' /tmp/tor*.log 2>/dev/null | wc -l)" -ge 2 ] && break; sleep 5
+          done
+
+      - name: Collect
+        run: python core/watch.py --public public --state core/state.json > /tmp/run.log 2>&1 && head -1 /tmp/run.log | grep -oE 'rows=.*'
+
+      - name: Alert
+        if: env.TG_TOKEN != ''
+        run: |
+          python - <<'PY'
+          import json, os, requests
+          d = json.load(open("core/last_run.json"))
+          th = [r for r in d["new"] if r["thai"]]
+          if th:
+              msg = "🇹🇭 leak-watch: new Thai claims\n" + "\n".join(f"• {r['victim']} — {r['group']} ({r['date']})" for r in th[:30])
+              requests.post(f"https://api.telegram.org/bot{os.environ['TG_TOKEN']}/sendMessage",
+                            data={"chat_id": os.environ["TG_CHAT"], "text": msg}, timeout=30)
+          PY
+
+      - name: Publish
+        run: |
+          for d in public core; do
+            git -C $d config user.name "leak-watch-bot"
+            git -C $d config user.email "leak-watch-bot@users.noreply.github.com"
+          done
+          git -C public add -A
+          git -C public diff --cached --quiet || git -C public commit -qm "snapshot $(date -u +%F)"
+          git -C public push -q
+          git -C core add state.json last_run.json
+          git -C core diff --cached --quiet || git -C core commit -qm "state $(date -u +%F)"
+          git -C core push -q
